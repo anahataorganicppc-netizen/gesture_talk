@@ -3,8 +3,7 @@
   "framework": "flask",
   "functions": {
     "app.py": {
-      "maxDuration": 60,
-      "excludeFiles": "{public/**,screenshots/**,GestureTalk_Project_Documentation.pdf,confusion_matrix.png,overall_metrics.png,per_class_metrics.png,labels.csv,collect_sequences.py,train_lstm_model.py,check_accuracy.py,dataset_analysis.py,fix_dataset_structure.py,generate_results_figures.py,README.md}"
+      "maxDuration": 60
     }
   },
   "headers": [
