@@ -56,7 +56,7 @@
 
     /* CAMERA */
     .camera-wrap{position:relative;border-radius:14px;overflow:hidden;background:#1a1208;aspect-ratio:4/3;}
-    #video-feed{width:100%;height:100%;object-fit:cover;display:block;}
+    #video-feed{width:100%;height:100%;object-fit:cover;display:block;transform:scaleX(-1);}
     .cam-placeholder{position:absolute;inset:0;display:flex;flex-direction:column;
                      align-items:center;justify-content:center;gap:12px;
                      color:rgba(253,246,238,.5);font-size:.9rem;}
@@ -161,7 +161,8 @@
         <div class="card">
           <div class="card-title">📷 Live Camera</div>
           <div class="camera-wrap">
-            <img id="video-feed" src="" alt="Camera" style="display:none"/>
+            <video id="video-feed" autoplay playsinline muted aria-label="Live camera" style="display:none"></video>
+            <canvas id="capture-canvas" width="640" height="480" hidden></canvas>
             <div class="cam-placeholder" id="cam-placeholder">
               <div class="cam-icon">📷</div>
               <div>Click Start Camera to begin</div>
@@ -235,9 +236,24 @@
 
   <script>
     const API = '';
-    let pollingInterval = null, lastPendingWord = '', currentSentence = '';
+    // ~15 samples/sec matches the original server loop (30 fps webcam, every 2nd frame).
+    const SAMPLE_INTERVAL_MS = 66;
+    const MAX_FRAMES_PER_REQUEST = 8;
+    const MAX_QUEUED_FRAMES = 16;
+    const EMPTY_STATE = () => ({sequence:[], prediction_history:[], prediction_queue:[],
+      current_sign:null, confidence:0, pending_word:null, hold_counter:0});
+
+    let lastPendingWord = '', currentSentence = '';
+    let sentenceWords = [];
+    let recState = EMPTY_STATE();
+    let mediaStream = null, captureTimer = null, running = false, inFlight = false;
+    let pendingClearedDuringFlight = false;
+    let frameQueue = [];
+    const sessionId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)).replace(/[^a-zA-Z0-9-]/g, '');
 
     const videoFeed = document.getElementById('video-feed');
+    const captureCanvas = document.getElementById('capture-canvas');
+    const captureCtx = captureCanvas.getContext('2d');
     const camPlaceholder = document.getElementById('cam-placeholder');
     const holdBar = document.getElementById('hold-bar');
     const holdLabel = document.getElementById('hold-label');
@@ -256,37 +272,88 @@
       setTimeout(() => toast.classList.remove('show'), dur);
     }
 
-    document.getElementById('btn-start-cam').addEventListener('click', () => {
-      videoFeed.src = `${API}/video_feed?t=${Date.now()}`;
+    document.getElementById('btn-start-cam').addEventListener('click', async () => {
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: {width:{ideal:640}, height:{ideal:480}, facingMode:'user'}, audio:false
+        });
+      } catch (e) {
+        showToast('Camera access was blocked or is unavailable', 3200);
+        return;
+      }
+      videoFeed.srcObject = mediaStream;
       videoFeed.style.display = 'block'; camPlaceholder.style.display = 'none';
       document.getElementById('btn-start-cam').style.display = 'none';
       document.getElementById('btn-stop-cam').style.display = 'inline-flex';
-      startPolling();
+      recState = EMPTY_STATE(); frameQueue = []; running = true;
+      captureTimer = setInterval(captureFrame, SAMPLE_INTERVAL_MS);
     });
 
-    document.getElementById('btn-stop-cam').addEventListener('click', async () => {
-      await fetch(`${API}/api/stop_camera`, {method:'POST'});
-      videoFeed.src = ''; videoFeed.style.display = 'none';
+    document.getElementById('btn-stop-cam').addEventListener('click', () => {
+      running = false;
+      clearInterval(captureTimer); frameQueue = [];
+      if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+      mediaStream = null; videoFeed.srcObject = null; videoFeed.style.display = 'none';
       camPlaceholder.style.display = 'flex';
       document.getElementById('btn-start-cam').style.display = 'inline-flex';
       document.getElementById('btn-stop-cam').style.display = 'none';
       pendingActions.classList.remove('show');
-      stopPolling();
+      recState = EMPTY_STATE(); lastPendingWord = '';
+      updateUI({state: recState, hold_progress: 0});
     });
 
-    function startPolling() { pollingInterval = setInterval(pollState, 400); }
-    function stopPolling() { clearInterval(pollingInterval); }
-
-    async function pollState() {
-      try {
-        const res = await fetch(`${API}/api/state`);
-        const data = await res.json();
-        updateUI(data);
-      } catch(e) {}
+    function captureFrame() {
+      if (!running || videoFeed.readyState < 2) return;
+      captureCtx.drawImage(videoFeed, 0, 0, captureCanvas.width, captureCanvas.height);
+      captureCanvas.toBlob(blob => {
+        if (!blob || !running) return;
+        frameQueue.push(blob);
+        if (frameQueue.length > MAX_QUEUED_FRAMES) frameQueue.splice(0, frameQueue.length - MAX_QUEUED_FRAMES);
+        sendFrames();
+      }, 'image/jpeg', 0.85);
     }
 
-    function updateUI(data) {
-      holdBar.style.width = data.hold_progress + '%';
+    async function sendFrames() {
+      if (inFlight || !running || !frameQueue.length) return;
+      inFlight = true; pendingClearedDuringFlight = false;
+      const batch = frameQueue.splice(0, MAX_FRAMES_PER_REQUEST);
+      const form = new FormData();
+      batch.forEach((b, i) => form.append('frames', b, `f${i}.jpg`));
+      form.append('session_id', sessionId);
+      form.append('state', JSON.stringify(recState));
+      try {
+        const res = await fetch(`${API}/api/process_frames`, {method:'POST', body:form});
+        if (res.ok && running) {
+          const data = await res.json();
+          if (pendingClearedDuringFlight) data.state.pending_word = null;
+          recState = data.state;
+          updateUI(data);
+        } else if (res.status === 400) {
+          recState = EMPTY_STATE();
+        }
+      } catch (e) {
+        // Transient network error: keep current state and retry with the next frames.
+      } finally {
+        inFlight = false;
+        if (frameQueue.length) sendFrames();
+      }
+    }
+
+    function clearPending() {
+      recState.pending_word = null;
+      pendingClearedDuringFlight = true;
+      pendingActions.classList.remove('show'); lastPendingWord = '';
+    }
+
+    function setSentence(words) {
+      sentenceWords = words;
+      currentSentence = sentenceWords.join(' ');
+      renderSentence(sentenceWords);
+    }
+
+    function updateUI(res) {
+      const data = res.state;
+      holdBar.style.width = res.hold_progress + '%';
       
       if (data.current_sign) {
         holdLabel.textContent = `Detecting: ${data.current_sign} — keep holding`;
@@ -307,49 +374,52 @@
         pendingActions.classList.remove('show');
       }
 
-      currentSentence = data.sentence;
-      renderSentence(data.sentence_words);
     }
 
     function renderSentence(words) {
-      if (!words || !words.length) {
-        sentenceBox.innerHTML = ''; sentenceBox.classList.add('empty'); return;
-      }
+      sentenceBox.replaceChildren();
+      if (!words || !words.length) { sentenceBox.classList.add('empty'); return; }
       sentenceBox.classList.remove('empty');
-      sentenceBox.innerHTML = words.map(w => `<span class="word-chip">${w}</span>`).join('');
+      words.forEach(w => {
+        const chip = document.createElement('span');
+        chip.className = 'word-chip'; chip.textContent = w;
+        sentenceBox.appendChild(chip);
+      });
     }
 
-    document.getElementById('btn-confirm').addEventListener('click', async () => {
-      await fetch(`${API}/api/confirm_word`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({})});
-      pendingActions.classList.remove('show'); lastPendingWord = '';
-      showToast('✅ Word added!'); pollState();
+    document.getElementById('btn-confirm').addEventListener('click', () => {
+      const word = recState.pending_word || lastPendingWord;
+      if (word) setSentence([...sentenceWords, word]);
+      clearPending();
+      showToast('✅ Word added!');
     });
 
-    document.getElementById('btn-skip').addEventListener('click', async () => {
-      await fetch(`${API}/api/skip_word`, {method:'POST'});
-      pendingActions.classList.remove('show'); lastPendingWord = '';
-      pollState();
+    document.getElementById('btn-skip').addEventListener('click', () => {
+      clearPending();
     });
 
     document.getElementById('btn-add-custom').addEventListener('click', addCustomText);
-    customTextInput.addEventListener('keydown', e => { if (e.key==='Enter') addCustomText(); });
-
-    async function addCustomText() {
-      const t = customTextInput.value.trim(); if (!t) return;
-      await fetch(`${API}/api/add_custom_text`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text:t})});
-      customTextInput.value = ''; showToast(`✏️ Added "${t}"`); pollState();
-    }
-
-    document.getElementById('btn-undo').addEventListener('click', async () => {
-      await fetch(`${API}/api/remove_last_word`, {method:'POST'});
-      showToast('↩ Last word removed'); pollState();
+    customTextInput.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.nativeEvent?.isComposing || e.isComposing || e.keyCode === 229) return;
+      addCustomText();
     });
 
-    document.getElementById('btn-clear').addEventListener('click', async () => {
-      await fetch(`${API}/api/clear_sentence`, {method:'POST'});
+    function addCustomText() {
+      const t = customTextInput.value.trim(); if (!t) return;
+      setSentence([...sentenceWords, t]);
+      customTextInput.value = ''; showToast(`✏️ Added "${t}"`);
+    }
+
+    document.getElementById('btn-undo').addEventListener('click', () => {
+      setSentence(sentenceWords.slice(0, -1));
+      showToast('↩ Last word removed');
+    });
+
+    document.getElementById('btn-clear').addEventListener('click', () => {
+      setSentence([]);
       translatedText.textContent = 'Translation appears here';
       translatedText.className = 'translated-text empty';
-      showToast('🗑 Cleared'); pollState();
+      showToast('🗑 Cleared');
     });
 
     document.getElementById('btn-translate').addEventListener('click', async () => {

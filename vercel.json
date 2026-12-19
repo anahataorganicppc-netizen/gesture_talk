@@ -1,14 +1,18 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "build": {
-    "env": {
-      "VERCEL_SUPPORT_LARGE_FUNCTIONS": "1"
-    }
-  },
+  "framework": "flask",
   "functions": {
     "app.py": {
       "maxDuration": 60,
-      "excludeFiles": "{screenshots/**,*.pdf,*.png,collect_sequences.py,train_lstm_model.py,check_accuracy.py,dataset_analysis.py,fix_dataset_structure.py,generate_results_figures.py}"
+      "excludeFiles": "{public/**,screenshots/**,GestureTalk_Project_Documentation.pdf,confusion_matrix.png,overall_metrics.png,per_class_metrics.png,labels.csv,collect_sequences.py,train_lstm_model.py,check_accuracy.py,dataset_analysis.py,fix_dataset_structure.py,generate_results_figures.py,README.md}"
     }
-  }
+  },
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Strict-Transport-Security", "value": "max-age=63072000" }
+      ]
+    }
+  ]
 }

@@ -1,15 +1,28 @@
+import io
+import json
+import math
+import os
+import threading
+from collections import OrderedDict, deque
+
 import cv2
 import numpy as np
 import mediapipe as mp
 import tensorflow as tf
-from flask import Flask, render_template, Response, jsonify, request, send_file
+from flask import Flask, render_template, jsonify, request, send_file
 from flask_cors import CORS
-from collections import deque
 from gtts import gTTS
 from deep_translator import GoogleTranslator
-import tempfile
 
-app = Flask(__name__)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# Static assets live in public/static so Vercel serves them from its CDN.
+# Flask serves the same folder at /static when running locally.
+app = Flask(
+    __name__,
+    static_folder=os.path.join(BASE_DIR, "public", "static"),
+    static_url_path="/static",
+)
 CORS(app)
 
 # =========================
@@ -49,8 +62,14 @@ LANGUAGES = list(LANG_CODES.keys())
 # LOAD MODEL
 # =========================
 
-model = tf.keras.models.load_model("isl_lstm_model.keras")
-labels = np.load("labels.npy")
+model = tf.keras.models.load_model(os.path.join(BASE_DIR, "isl_lstm_model.keras"))
+labels = np.load(os.path.join(BASE_DIR, "labels.npy"))
+LABEL_SET = set(str(l) for l in labels)
+NUM_CLASSES = len(labels)
+
+# Keras predict is not guaranteed thread-safe; Vercel Fluid compute can run
+# concurrent requests on one instance.
+model_lock = threading.Lock()
 
 # =========================
 # SETTINGS
@@ -59,20 +78,17 @@ labels = np.load("labels.npy")
 HOLD_FRAMES = 3
 CONF_THRESHOLD = 0.40
 
-sequence = deque(maxlen=20)
-prediction_history = deque(maxlen=4)
-prediction_queue = deque(maxlen=4)
+SEQUENCE_LENGTH = 20
+PREDICTION_HISTORY_LEN = 4
+PREDICTION_QUEUE_LEN = 4
+LANDMARK_SIZE = 126
 
-# =========================
-# GLOBAL STATE
-# =========================
-
-cap = None
-sentence_words = []
-current_sign = None
-confidence = 0
-pending_word = None
-hold_counter = 0
+# The original local loop read ~30 fps from the webcam and appended every 2nd
+# frame to the sequence (frame_counter % 2 == 0). The browser now does that
+# sampling and sends ~15 frames per second, so every frame received here is
+# one sequence sample.
+MAX_FRAMES_PER_REQUEST = 8
+MAX_FRAME_BYTES = 1_000_000
 
 # =========================
 # MEDIAPIPE
@@ -80,13 +96,36 @@ hold_counter = 0
 
 mp_hands = mp.solutions.hands
 
-hands = mp_hands.Hands(
-    static_image_mode=False,
-    max_num_hands=2,
-    model_complexity=0,
-    min_detection_confidence=0.6,
-    min_tracking_confidence=0.6
-)
+
+def create_hands():
+    return mp_hands.Hands(
+        static_image_mode=False,
+        max_num_hands=2,
+        model_complexity=0,
+        min_detection_confidence=0.6,
+        min_tracking_confidence=0.6
+    )
+
+
+# One Hands tracker per browser session (per instance), so MediaPipe's
+# frame-to-frame tracking behaves like the original single-user loop and
+# trackers are never shared between concurrent users.
+MAX_HANDS_SESSIONS = 16
+hands_sessions = OrderedDict()
+hands_sessions_lock = threading.Lock()
+
+
+def get_hands(session_id):
+    with hands_sessions_lock:
+        entry = hands_sessions.get(session_id)
+        if entry is not None:
+            hands_sessions.move_to_end(session_id)
+            return entry
+        if len(hands_sessions) >= MAX_HANDS_SESSIONS:
+            hands_sessions.popitem(last=False)
+        entry = (create_hands(), threading.Lock())
+        hands_sessions[session_id] = entry
+        return entry
 
 # =========================
 # LANDMARK EXTRACTION
@@ -126,165 +165,179 @@ def extract_landmarks(results):
     return points.reshape(-1)
 
 # =========================
-# VIDEO STREAM
+# RECOGNITION STATE
 # =========================
+# Serverless instances don't share memory, so the recognition state that used
+# to live in globals is round-tripped through the browser on every request.
 
-def generate_frames():
 
-    global cap,current_sign,confidence,pending_word,hold_counter
+class InvalidState(ValueError):
+    pass
 
-    cap = cv2.VideoCapture(0)
 
-    cap.set(cv2.CAP_PROP_BUFFERSIZE,1)
+def _finite_vector(values, size):
+    if not isinstance(values, list) or len(values) != size:
+        raise InvalidState("bad vector size")
+    for v in values:
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+            raise InvalidState("bad vector value")
+    return values
 
-    frame_counter = 0
 
-    while True:
+def load_state(raw):
+    data = raw if isinstance(raw, dict) else {}
 
-        success, frame = cap.read()
+    seq = data.get("sequence") or []
+    hist = data.get("prediction_history") or []
+    queue = data.get("prediction_queue") or []
+    if not isinstance(seq, list) or not isinstance(hist, list) or not isinstance(queue, list):
+        raise InvalidState("bad state containers")
 
-        if not success:
-            break
+    sequence = deque(
+        (np.array(_finite_vector(v, LANDMARK_SIZE), dtype=np.float64) for v in seq[-SEQUENCE_LENGTH:]),
+        maxlen=SEQUENCE_LENGTH,
+    )
+    prediction_history = deque(
+        (np.array(_finite_vector(v, NUM_CLASSES), dtype=np.float32) for v in hist[-PREDICTION_HISTORY_LEN:]),
+        maxlen=PREDICTION_HISTORY_LEN,
+    )
+    for l in queue:
+        if l not in LABEL_SET:
+            raise InvalidState("bad label")
+    prediction_queue = deque((np.str_(l) for l in queue[-PREDICTION_QUEUE_LEN:]), maxlen=PREDICTION_QUEUE_LEN)
 
-        frame = cv2.flip(frame,1)
+    current_sign = data.get("current_sign")
+    pending_word = data.get("pending_word")
+    if current_sign is not None and current_sign not in LABEL_SET:
+        raise InvalidState("bad current_sign")
+    if pending_word is not None and pending_word not in LABEL_SET:
+        raise InvalidState("bad pending_word")
 
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    hold_counter = data.get("hold_counter", 0)
+    confidence = data.get("confidence", 0)
+    if not isinstance(hold_counter, int) or isinstance(hold_counter, bool) or not (0 <= hold_counter <= 10_000):
+        raise InvalidState("bad hold_counter")
+    if not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+        raise InvalidState("bad confidence")
 
-        results = hands.process(rgb)
+    return {
+        "sequence": sequence,
+        "prediction_history": prediction_history,
+        "prediction_queue": prediction_queue,
+        "current_sign": current_sign,
+        "confidence": confidence,
+        "pending_word": pending_word,
+        "hold_counter": hold_counter,
+    }
 
-        landmarks = extract_landmarks(results)
 
-        frame_counter += 1
+def dump_state(state):
+    return {
+        "sequence": [v.tolist() for v in state["sequence"]],
+        "prediction_history": [v.tolist() for v in state["prediction_history"]],
+        "prediction_queue": [str(l) for l in state["prediction_queue"]],
+        "current_sign": None if state["current_sign"] is None else str(state["current_sign"]),
+        "confidence": float(state["confidence"]),
+        "pending_word": None if state["pending_word"] is None else str(state["pending_word"]),
+        "hold_counter": int(state["hold_counter"]),
+    }
 
-        if frame_counter % 2 == 0:
+# =========================
+# FRAME PROCESSING
+# =========================
+# Same pipeline as the original generate_frames() loop, applied to frames the
+# browser captured instead of a server-side webcam.
 
-            sequence.append(landmarks)
+def process_frame(frame, hands, state):
 
-            if len(sequence) == 20:
+    sequence = state["sequence"]
+    prediction_history = state["prediction_history"]
+    prediction_queue = state["prediction_queue"]
 
-                input_data = np.expand_dims(sequence, axis=0)
+    frame = cv2.flip(frame,1)
 
-                prediction = model.predict(input_data, verbose=0)[0]
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-                prediction_history.append(prediction)
+    results = hands.process(rgb)
 
-                avg_pred = np.mean(prediction_history, axis=0)
+    landmarks = extract_landmarks(results)
 
-                idx = np.argmax(avg_pred)
-                conf = avg_pred[idx]
-                label = labels[idx]
+    sequence.append(landmarks)
 
-                prediction_queue.append(label)
+    if len(sequence) == SEQUENCE_LENGTH:
 
-                if len(prediction_queue) == prediction_queue.maxlen:
-                    label = max(set(prediction_queue), key=prediction_queue.count)
+        input_data = np.expand_dims(sequence, axis=0)
 
-                if conf > CONF_THRESHOLD and label != "NO_SIGN":
+        with model_lock:
+            prediction = model.predict(input_data, verbose=0)[0]
 
-                    current_sign = label
-                    confidence = round(conf*100,2)
+        prediction_history.append(prediction)
 
-                    hold_counter += 1
+        avg_pred = np.mean(prediction_history, axis=0)
 
-                    if hold_counter >= HOLD_FRAMES:
-                        pending_word = label
+        idx = np.argmax(avg_pred)
+        conf = avg_pred[idx]
+        label = labels[idx]
 
-                else:
+        prediction_queue.append(label)
 
-                    hold_counter = max(0,hold_counter-1)
+        if len(prediction_queue) == prediction_queue.maxlen:
+            label = max(set(prediction_queue), key=prediction_queue.count)
 
-                    if hold_counter == 0:
-                        current_sign = None
-                        confidence = 0
+        if conf > CONF_THRESHOLD and label != "NO_SIGN":
 
-        ret, buffer = cv2.imencode(".jpg", frame)
-        frame = buffer.tobytes()
+            state["current_sign"] = label
+            state["confidence"] = round(conf*100,2)
 
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+            state["hold_counter"] += 1
+
+            if state["hold_counter"] >= HOLD_FRAMES:
+                state["pending_word"] = label
+
+        else:
+
+            state["hold_counter"] = max(0,state["hold_counter"]-1)
+
+            if state["hold_counter"] == 0:
+                state["current_sign"] = None
+                state["confidence"] = 0
 
 # =========================
 # ROUTES
 # =========================
 
-@app.route("/video_feed")
-def video_feed():
-    return Response(generate_frames(),
-        mimetype="multipart/x-mixed-replace; boundary=frame")
+@app.route("/api/process_frames", methods=["POST"])
+def process_frames():
 
-@app.route("/api/state")
-def get_state():
+    frames = request.files.getlist("frames")
+    if not frames or len(frames) > MAX_FRAMES_PER_REQUEST:
+        return jsonify({"error": "Send between 1 and 8 frames."}), 400
+
+    session_id = request.form.get("session_id", "")
+    if not (8 <= len(session_id) <= 64) or not session_id.replace("-", "").isalnum():
+        return jsonify({"error": "Invalid session."}), 400
+
+    try:
+        state = load_state(json.loads(request.form.get("state") or "{}"))
+    except (InvalidState, json.JSONDecodeError):
+        return jsonify({"error": "Invalid recognition state."}), 400
+
+    hands, hands_lock = get_hands(session_id)
+
+    with hands_lock:
+        for f in frames:
+            data = f.read(MAX_FRAME_BYTES + 1)
+            if not data or len(data) > MAX_FRAME_BYTES:
+                return jsonify({"error": "Frame too large."}), 400
+            frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                return jsonify({"error": "Could not decode frame."}), 400
+            process_frame(frame, hands, state)
 
     return jsonify({
-        "current_sign": current_sign,
-        "confidence": confidence,
-        "pending_word": pending_word,
-        "sentence_words": sentence_words,
-        "sentence": " ".join(sentence_words)
+        "state": dump_state(state),
+        "hold_progress": min(100, round(state["hold_counter"] / HOLD_FRAMES * 100)),
     })
-
-@app.route("/api/confirm_word", methods=["POST"])
-def confirm_word():
-
-    global pending_word
-
-    if pending_word:
-        sentence_words.append(pending_word)
-
-    pending_word = None
-
-    return jsonify({"status":"ok"})
-
-@app.route("/api/clear_sentence", methods=["POST"])
-def clear_sentence():
-
-    sentence_words.clear()
-
-    return jsonify({"status":"cleared"})
-
-@app.route("/api/add_custom_text", methods=["POST"])
-def add_custom_text():
-
-    # Adds a typed word or name (from the "Type a name or word" box) to the sentence
-    text = request.json.get("text", "").strip()
-
-    if text:
-        sentence_words.append(text)
-
-    return jsonify({"status":"ok"})
-
-@app.route("/api/remove_last_word", methods=["POST"])
-def remove_last_word():
-
-    # Powers the "Undo" button: removes the most recently added word
-    if sentence_words:
-        sentence_words.pop()
-
-    return jsonify({"status":"removed"})
-
-@app.route("/api/skip_word", methods=["POST"])
-def skip_word():
-
-    # Powers the "Skip" button: discards the word currently waiting to be confirmed
-    global pending_word
-
-    pending_word = None
-
-    return jsonify({"status":"skipped"})
-
-@app.route("/api/stop_camera", methods=["POST"])
-def stop_camera():
-
-    # Powers the "Stop" button: releases the webcam so the camera light turns off
-    global cap
-
-    if cap is not None:
-        try:
-            cap.release()
-        except Exception:
-            pass
-
-    return jsonify({"status":"stopped"})
 
 # =========================
 # TRANSLATE
@@ -330,11 +383,12 @@ def speak():
 
         tts = gTTS(text=text_to_speak, lang=lang_code)
 
-        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+        # In-memory buffer: serverless /tmp is small and temp files would leak.
+        audio = io.BytesIO()
+        tts.write_to_fp(audio)
+        audio.seek(0)
 
-        tts.save(temp_file.name)
-
-        return send_file(temp_file.name, mimetype="audio/mpeg")
+        return send_file(audio, mimetype="audio/mpeg")
 
     except Exception:
         # If speech can't be produced (e.g. no internet), tell the page kindly
@@ -349,6 +403,14 @@ def landing():
 @app.route("/app")
 def index():
     return render_template("index.html", languages=LANGUAGES)
+
+
+@app.after_request
+def add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
+    return response
 
 # =========================
 
