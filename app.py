@@ -8,7 +8,7 @@ from collections import OrderedDict, deque
 import cv2
 import numpy as np
 import mediapipe as mp
-import tensorflow as tf
+from numpy_lstm import NumpyLSTMModel
 from flask import Flask, render_template, jsonify, request, send_file
 from flask_cors import CORS
 from gtts import gTTS
@@ -62,7 +62,9 @@ LANGUAGES = list(LANG_CODES.keys())
 # LOAD MODEL
 # =========================
 
-model = tf.keras.models.load_model(os.path.join(BASE_DIR, "isl_lstm_model.keras"))
+# Weights exported from isl_lstm_model.keras (see export_weights.py); numpy-only
+# inference keeps the serverless bundle under Vercel's 500 MB limit.
+model = NumpyLSTMModel(os.path.join(BASE_DIR, "isl_lstm_weights.npz"))
 labels = np.load(os.path.join(BASE_DIR, "labels.npy"))
 LABEL_SET = set(str(l) for l in labels)
 NUM_CLASSES = len(labels)
