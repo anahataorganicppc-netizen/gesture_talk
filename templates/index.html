@@ -426,7 +426,8 @@
       if (!currentSentence) { showToast('⚠️ No sentence yet'); return; }
       const lang = document.getElementById('lang-select').value;
       const res = await fetch(`${API}/api/translate`, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sentence:currentSentence, language:lang})});
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast(data.error || 'Translation failed', 3200); return; }
       translatedText.className = 'translated-text'; translatedText.textContent = data.translated || '—';
     });
 
