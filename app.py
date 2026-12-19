@@ -356,7 +356,13 @@ def translate():
     # If something unexpected comes in, fall back to using it as-is.
     target_code = LANG_CODES.get(language, language)
 
-    translated = GoogleTranslator(source="auto", target=target_code).translate(sentence)
+    if not sentence:
+        return jsonify({"error": "No sentence provided"}), 400
+
+    try:
+        translated = GoogleTranslator(source="auto", target=target_code).translate(sentence)
+    except Exception as exc:
+        return jsonify({"error": f"Translation service unavailable: {exc}"}), 502
 
     return jsonify({"translated":translated})
 
